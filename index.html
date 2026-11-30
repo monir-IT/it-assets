@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Mareez IT Assets</title>
+<style>
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:#1f2a37;color:#fff;font:16px/1.5 system-ui,-apple-system,"Segoe UI",Arial,sans-serif;text-align:center;padding:24px;box-sizing:border-box}
+  a{color:#9fd9de}
+</style>
+<script>
+  // Paste the web app address from Apps Script (Deploy > Manage deployments). It ends with /exec.
+  var APP = 'https://script.google.com/macros/s/AKfycbyCwLWiN1Rxba_CxyfRsCKrfYVE8U4c7bon5MQIqDzg/dev';
+  // Keeps everything after the address (?a=..., ?page=ack&t=...) so QR codes and email links keep working.
+  location.replace(APP + location.search + location.hash);
+</script>
+</head>
+<body>
+  <p>Opening Mareez IT Assets…<br><a id="go" href="#">Tap here if nothing happens</a></p>
+  <script>document.getElementById('go').href = APP + location.search;</script>
+</body>
+</html>
