@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1f2a37">
+<title>Mareez IT</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="../icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<link rel="stylesheet" href="app.css">
+<script src="config.js"></script>
+<script src="qrcode.min.js" defer></script>
+<script src="app.js" defer></script>
+</head>
+<body>
+<div id="boot" class="boot"><div class="logo">M</div><p>Mareez IT</p></div>
+
+<!-- sign in -->
+<section id="signin" class="signin" hidden>
+  <form id="empForm" class="sform" novalidate>
+    <div class="logo">M</div>
+    <h1>My company devices</h1>
+    <p class="lead">Sign in with your Iqama number and the 6-digit PIN from the IT Department.</p>
+    <p class="err" id="empErr" role="alert" hidden></p>
+    <label class="fld">Iqama number<input id="ei" inputmode="numeric" autocomplete="username" maxlength="10" placeholder="10 digits"></label>
+    <label class="fld">PIN<input id="ep" type="password" inputmode="numeric" autocomplete="current-password" maxlength="6" placeholder="6 digits"></label>
+    <button class="btn pri big" type="submit" id="empBtn">Sign in</button>
+    <p class="hint">No PIN, or forgot it? Ask the IT Department.</p>
+    <button type="button" class="swap" id="toMgmt">Management login</button>
+  </form>
+  <form id="mgmtForm" class="sform" novalidate hidden>
+    <div class="logo">M</div>
+    <h1>Management login</h1>
+    <p class="lead">IT, managers and viewers: your usual username and password.</p>
+    <p class="err" id="mgmtErr" role="alert" hidden></p>
+    <label class="fld">Username<input id="mu" autocomplete="username" autocapitalize="none"></label>
+    <label class="fld">Password<input id="mp" type="password" autocomplete="current-password"></label>
+    <button class="btn pri big" type="submit" id="mgmtBtn">Sign in</button>
+    <button type="button" class="swap" id="toEmp">← Employee sign-in</button>
+  </form>
+</section>
+
+<!-- the app -->
+<div id="shell" class="shell" hidden>
+  <header class="bar">
+    <button type="button" class="ib" id="back" aria-label="Back" hidden><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    <h1 id="title">Mareez IT</h1>
+    <span class="sp"></span>
+    <span id="barAct"></span>
+  </header>
+  <div id="load" class="loadbar" aria-hidden="true"></div>
+  <main id="view" class="view" tabindex="-1"></main>
+  <nav class="tabs" id="tabs" aria-label="Main"></nav>
+</div>
+
+<!-- scanner -->
+<div id="scanner" class="scanner" hidden role="dialog" aria-modal="true" aria-labelledby="scTitle">
+  <div class="schead"><h2 id="scTitle">Scan</h2><button type="button" class="ib light" id="scClose" aria-label="Close the scanner">✕</button></div>
+  <div class="scbox"><video id="scVideo" playsinline muted></video><div class="frame" aria-hidden="true"></div><p class="scmsg" id="scMsg">Starting the camera…</p></div>
+  <div class="scfoot">
+    <p class="sclast" id="scLast" aria-live="polite"></p>
+    <form id="scForm" class="scform"><input id="scText" placeholder="Or type asset no / serial" autocapitalize="characters" aria-label="Type an asset number or serial"><button class="btn" type="submit">Add</button></form>
+    <button type="button" class="btn pri big" id="scDone">Done</button>
+  </div>
+</div>
+
+<div id="sheet" class="sheet" hidden role="dialog" aria-modal="true" aria-labelledby="shTitle"><div class="shbox"><div class="shhead"><h2 id="shTitle"></h2><button type="button" class="ib" id="shClose" aria-label="Close">✕</button></div><div id="shBody" class="shbody"></div></div></div>
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>
