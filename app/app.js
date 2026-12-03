@@ -29,11 +29,16 @@ const ic = (k, extra) => '<svg viewBox="0 0 24 24" fill="none" stroke="currentCo
 const CHEV = '<span class="chev">' + ic('chev', ' width="20" height="20"') + '</span>';
 
 /* ---------- state, kept on the phone ---------- */
-const S = { mode: '', token: '', sess: '', b: null, emp: null, ho: { nos: [], emp: null, branchId: '' }, busy: 0, kept: {} };
+const S = { mode: '', token: '', sess: '', b: null, emp: null, ho: { nos: [], emp: null, branchId: '' }, busy: 0, kept: {}, pushToken: '' };
 const store = {
   get() { try { return JSON.parse(localStorage.getItem('mrz_app') || '{}'); } catch (e) { return {}; } },
   set(o) { try { localStorage.setItem('mrz_app', JSON.stringify(Object.assign(store.get(), o))); } catch (e) {} },
 };
+
+/* ---------- inside the Android app: Capacitor plugins, reached through its bridge ---------- */
+const CAP = window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform() ? window.Capacitor : null;
+const nat = (plugin, method, opts) => CAP.nativePromise(plugin, method, opts || {});
+async function openLink(url) { if (CAP) { try { await nat('Browser', 'open', { url: url }); return; } catch (e) {} } window.open(url, '_blank', 'noopener'); }
 
 /* ---------- talking to the server ---------- */
 function loading(on) { S.busy = Math.max(0, S.busy + (on ? 1 : -1)); $('load').classList.toggle('on', S.busy > 0); }
@@ -90,12 +95,14 @@ function beep() {
 }
 
 /* ---------- sign in ---------- */
-function showSignIn(mode, msg) {
+function showSignIn(mode, msg, auto) {
   $('boot').hidden = true; $('shell').hidden = true; $('signin').hidden = false;
   mode = mode || store.get().lastMode || 'emp';
   $('empForm').hidden = mode !== 'emp'; $('mgmtForm').hidden = mode === 'emp';
   const err = mode === 'emp' ? $('empErr') : $('mgmtErr');
   err.hidden = !msg; err.textContent = msg || '';
+  bioButtons();
+  if (auto && CAP && bioOn(mode)) setTimeout(() => bioSignIn(mode), 300);   // opening the app: ask for the fingerprint straight away
 }
 $('toMgmt').addEventListener('click', () => { store.set({ lastMode: 'mgmt' }); showSignIn('mgmt'); $('mu').focus(); });
 $('toEmp').addEventListener('click', () => { store.set({ lastMode: 'emp' }); showSignIn('emp'); $('ei').focus(); });
@@ -108,11 +115,13 @@ $('empForm').addEventListener('submit', async e => {
   const done = busyBtn($('empBtn'), 'Signing in…');
   try {
     const r = await post('signIn', [iq, pin]);
-    if (!r.ok) { err(r.error); $('ep').value = ''; $('ep').focus(); return; }
+    if (!r.ok) { err(r.error); $('ep').value = ''; $('ep').focus(); if (S.viaBio && /not right/i.test(r.error)) bioForget('emp'); return; }
     $('ep').value = '';
     S.mode = 'emp'; S.sess = r.data.session; store.set({ mode: 'emp', sess: S.sess, token: '', name: r.data.name, lastMode: 'emp' });
-    startEmp();
-  } catch (x) { err(x.message); } finally { done(); }
+    const viaBio = S.viaBio;
+    await startEmp();
+    if (!viaBio) bioOffer('emp', iq, pin, r.data.name);
+  } catch (x) { err(x.message); } finally { done(); S.viaBio = false; }
 });
 $('mgmtForm').addEventListener('submit', async e => {
   e.preventDefault();
@@ -120,16 +129,19 @@ $('mgmtForm').addEventListener('submit', async e => {
   if (!$('mu').value.trim() || !$('mp').value) { err('Type your username and password.'); return; }
   const done = busyBtn($('mgmtBtn'), 'Signing in…');
   try {
-    const r = await post('api', [null, 'login', { username: $('mu').value.trim(), password: $('mp').value }]);
-    if (!r.ok) { err(r.error); $('mp').value = ''; return; }
+    const un = $('mu').value.trim(), pw = $('mp').value;
+    const r = await post('api', [null, 'login', { username: un, password: pw }]);
+    if (!r.ok) { err(r.error); $('mp').value = ''; if (S.viaBio && /password|username/i.test(r.error)) bioForget('mgmt'); return; }
     $('mp').value = '';
+    if (!S.viaBio) setTimeout(() => bioOffer('mgmt', un, pw, r.data.user && r.data.user.name), 600);
     S.mode = 'mgmt'; S.token = r.data.token; store.set({ mode: 'mgmt', token: S.token, sess: '', lastMode: 'mgmt' });
     if (r.boot) setBoot(r.boot); else setBoot(await api('bootstrap'));
     startMgmt();
-  } catch (x) { err(x.message); } finally { done(); }
+  } catch (x) { err(x.message); } finally { done(); S.viaBio = false; }
 });
 function signedOut(msg) {
   const mode = S.mode;
+  if (msg && CAP && bioOn(mode)) setTimeout(() => bioSignIn(mode), 300);   // the session ended by itself: a fingerprint gets them back in
   S.mode = ''; S.token = ''; S.sess = ''; S.b = null; S.emp = null; S.kept = {}; S.ho = { nos: [], emp: null, branchId: '' };
   store.set({ mode: '', token: '', sess: '', boot: null });
   clearInterval(S.poll);
@@ -138,21 +150,144 @@ function signedOut(msg) {
   showSignIn(mode || undefined, msg);
 }
 async function signOut() {
+  try {
+    if (S.pushToken) await (S.mode === 'emp' ? emp('pushUnreg', { token: S.pushToken }, true) : api('pushUnreg', { token: S.pushToken }, true));   // this phone stops getting their notifications
+  } catch (e) {}
   try { if (S.mode === 'emp') await emp('signOut', {}, true); else await api('logout', null, true); } catch (e) {}
   signedOut('');
 }
 
+/* ---------- fingerprint sign-in (Android app): the PIN or password is kept in the phone's secure key store ---------- */
+const BIO = { emp: 'info.mareez.it.emp', mgmt: 'info.mareez.it.mgmt' };
+async function bioAvailable() { if (!CAP) return false; try { return !!(await nat('NativeBiometric', 'isAvailable', {})).isAvailable; } catch (e) { return false; } }
+const bioOn = mode => !!((store.get().bio || {})[mode]);
+function bioButtons() {
+  ['emp', 'mgmt'].forEach(m => {
+    const form = $(m + 'Form'), id = m + 'Bio';
+    let b = $(id);
+    if (!CAP || !bioOn(m)) { if (b) b.remove(); return; }
+    if (!b) {
+      b = document.createElement('button'); b.type = 'button'; b.id = id; b.className = 'btn big bio';
+      b.addEventListener('click', () => bioSignIn(m));
+      form.querySelector('.btn.pri').after(b);
+    }
+    b.textContent = 'Sign in with fingerprint (' + (store.get().bio || {})[m] + ')';
+  });
+}
+async function bioSignIn(mode) {
+  try {
+    await nat('NativeBiometric', 'verifyIdentity', { reason: 'Sign in to Mareez IT', title: 'Mareez IT', subtitle: 'Sign in', negativeButtonText: 'Cancel' });
+    const c = await nat('NativeBiometric', 'getCredentials', { server: BIO[mode] });
+    S.viaBio = true;
+    if (mode === 'emp') { $('ei').value = c.username; $('ep').value = c.password; $('empForm').requestSubmit(); }
+    else { $('mu').value = c.username; $('mp').value = c.password; $('mgmtForm').requestSubmit(); }
+  } catch (e) { S.viaBio = false; }
+}
+async function bioOffer(mode, username, password, name) {
+  if (!CAP || bioOn(mode) || store.get()['bioNo_' + mode] || !(await bioAvailable())) return;
+  sheet('Fingerprint sign-in', '<p style="margin-top:0">Next time, sign in with your fingerprint instead of typing your ' + (mode === 'emp' ? 'PIN' : 'password') + '?</p>' +
+    '<p style="font-size:14px;color:var(--mute)">It is kept locked on this phone only. Turn it off any time under ' + (mode === 'emp' ? 'Account' : 'More') + '.</p>' +
+    '<div class="btns"><button type="button" class="btn pri" id="bioYes">Use fingerprint</button><button type="button" class="btn" id="bioNo">Not now</button></div>', b => {
+    b.querySelector('#bioYes').addEventListener('click', async () => {
+      try {
+        await nat('NativeBiometric', 'verifyIdentity', { reason: 'Turn on fingerprint sign-in', title: 'Mareez IT', negativeButtonText: 'Cancel' });
+        await nat('NativeBiometric', 'setCredentials', { server: BIO[mode], username: username, password: password });
+        store.set({ bio: Object.assign({}, store.get().bio, { [mode]: mode === 'emp' ? 'Iqama ending ' + username.slice(-4) : username }) });
+        closeSheet(); toast('Fingerprint sign-in is on');
+      } catch (e) { toast('Fingerprint sign-in was not turned on', true); }
+    });
+    b.querySelector('#bioNo').addEventListener('click', () => { store.set({ ['bioNo_' + mode]: 1 }); closeSheet(); });
+  });
+}
+async function bioForget(mode) {
+  try { await nat('NativeBiometric', 'deleteCredentials', { server: BIO[mode] }); } catch (e) {}
+  const b = Object.assign({}, store.get().bio); delete b[mode]; store.set({ bio: b, ['bioNo_' + mode]: 0 });
+  bioButtons();
+}
+
+/* ---------- notifications (Android app) ---------- */
+const VALID_ROUTE = /^(me|home|requests|handovers|devices(\/[\w ]+)?|hnd\/[\w-]+|device\/[\w-]+)$/;
+function openRoute(r) {
+  r = String(r || '');
+  if (!VALID_ROUTE.test(r)) return;
+  if (!S.mode) { S.afterSignIn = r; return; }
+  if (S.mode === 'emp') { empLoad(true).then(() => go('me')).catch(() => go('me')); return; }
+  refreshBoot(true).then(() => go(r));
+}
+let pushReady = false;
+async function pushStart() {
+  if (!CAP) return;
+  if (!pushReady) {
+    pushReady = true;
+    try {
+      CAP.addListener('PushNotifications', 'registration', t => { S.pushToken = t.value; store.set({ pushToken: t.value }); pushSend(); });
+      CAP.addListener('PushNotifications', 'pushNotificationReceived', n => {   // the app is open: show it here and refresh
+        toast((n.title || '') + (n.body ? ': ' + n.body : ''));
+        if (S.mode === 'emp') empLoad(true).then(() => { if (/^#\/?me/.test(location.hash)) ROUTES.me(); }).catch(() => {});
+        else if (S.mode === 'mgmt') refreshBoot(true).then(tabs);
+      });
+      CAP.addListener('PushNotifications', 'pushNotificationActionPerformed', a => openRoute(a && a.notification && a.notification.data && a.notification.data.route));
+      let perm = await nat('PushNotifications', 'checkPermissions');
+      if (perm.receive !== 'granted' && perm.receive !== 'denied') perm = await nat('PushNotifications', 'requestPermissions');
+      if (perm.receive !== 'granted') return;
+      await nat('PushNotifications', 'createChannel', { id: 'mareez', name: 'Mareez IT', description: 'Handovers, requests and return dates', importance: 4, visibility: 1, vibration: true });
+      await nat('PushNotifications', 'register');
+    } catch (e) { pushReady = false; }
+  } else pushSend();
+}
+function pushSend() {
+  if (!S.pushToken) return;
+  const p = { token: S.pushToken, device: 'Android' };
+  if (S.mode === 'mgmt') api('pushReg', p, true).catch(() => {});
+  else if (S.mode === 'emp') emp('pushReg', p, true).catch(() => {});
+}
+
+/* ---------- app updates (Android app): download/version.json is written by the build ---------- */
+async function checkUpdate() {
+  if (!CAP || S.upd !== undefined) return;
+  S.upd = null;
+  try {
+    const [info, v] = await Promise.all([nat('App', 'getInfo'), fetch('download/version.json', { cache: 'no-store' }).then(r => r.json())]);
+    if (Number(v.build) > Number(info.build)) {
+      S.upd = v;
+      const bar = document.createElement('button'); bar.type = 'button'; bar.className = 'updbar'; bar.id = 'updBar';
+      bar.textContent = 'A new version of the app is ready (' + v.version + '). Tap to update.';
+      bar.addEventListener('click', () => openLink(new URL(v.apk, location.href).href));
+      $('shell').insertBefore(bar, $('view'));   // under the header, scrolls with the page
+    }
+  } catch (e) {}
+}
+
 /* ---------- scanner: the phone camera, or the Android app's own scanner ---------- */
 const SC = { stream: null, timer: null, detector: null, onCode: null, last: '', lastAt: 0, back: null };
+let nativeScan = null;   // null: not checked yet
+async function nativeScanReady() {
+  if (!CAP) return false;
+  if (nativeScan !== null) return nativeScan;
+  try {
+    nativeScan = !!(await nat('BarcodeScanner', 'isGoogleBarcodeScannerModuleAvailable')).available;
+    if (!nativeScan) { nat('BarcodeScanner', 'installGoogleBarcodeScannerModule').catch(() => {}); nativeScan = null; }   // downloads once; the camera below is used meanwhile
+  } catch (e) { nativeScan = false; }
+  return !!nativeScan;
+}
 async function openScanner(title, onCode, multi) {
+  if (await nativeScanReady()) {   // inside the Android app: Google's fast scanner, one code per opening
+    SC.onCode = onCode; SC.multi = !!multi;
+    const once = async () => { const r = await nat('BarcodeScanner', 'scan', { formats: [] }); const c = r && r.barcodes && r.barcodes[0]; return c ? String(c.rawValue || c.displayValue || '').trim() : ''; };
+    if (!multi) { try { const t = await once(); if (t) { beep(); handleCode(t); } } catch (e) {} return; }
+    for (;;) {   // scan, scan, scan… until Back
+      let t; try { t = await once(); } catch (e) { break; }
+      if (!t) continue;
+      beep();
+      const r = onCode(t) || {};
+      toast(r.text || t, !r.ok);
+    }
+    const after = SC.onClose; SC.onClose = null; if (after) after();
+    return;
+  }
   SC.onCode = onCode; SC.multi = !!multi; SC.back = document.activeElement;
   $('scTitle').textContent = title; $('scLast').textContent = ''; $('scLast').className = 'sclast'; $('scText').value = '';
   $('scDone').hidden = !multi; $('scanner').hidden = false; $('scMsg').textContent = 'Starting the camera…';
-  const native = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.BarcodeScanner;
-  if (native && !multi) {   // inside the Android app: its own fast scanner
-    try { const r = await native.scan(); const c = r && r.barcodes && r.barcodes[0]; closeScanner(); if (c) handleCode(c.rawValue || c.displayValue || ''); return; }
-    catch (e) { /* fall back to the camera below */ }
-  }
   try {
     SC.stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1280 } }, audio: false });
     if ($('scanner').hidden) { SC.stream.getTracks().forEach(t => t.stop()); SC.stream = null; return; }   // closed while the camera was starting
@@ -263,18 +398,23 @@ function labelSheet(a) {
     const file = () => new Promise(ok => $('lbCanvas').toBlob(b => ok(new File([b], a.assetNo + '-' + size + 'mm.png', { type: 'image/png' })), 'image/png'));
     body.querySelector('#lbShare').addEventListener('click', async () => {
       const f = await file();
-      const cap = window.Capacitor && window.Capacitor.Plugins;
-      if (cap && cap.Share && cap.Filesystem) {   // inside the Android app
+      if (CAP) {   // inside the Android app: the share sheet, e.g. straight to the Niimbot app
         try {
           const data = $('lbCanvas').toDataURL('image/png').split(',')[1];
-          const w = await cap.Filesystem.writeFile({ path: f.name, data: data, directory: 'CACHE' });
-          await cap.Share.share({ title: a.assetNo, files: [w.uri] }); return;
+          const w = await nat('Filesystem', 'writeFile', { path: f.name, data: data, directory: 'CACHE' });
+          await nat('Share', 'share', { title: a.assetNo, files: [w.uri], dialogTitle: 'Send the label to' }); return;
         } catch (e) { if (/cancel/i.test(String(e && e.message))) return; }
       }
       if (navigator.canShare && navigator.canShare({ files: [f] })) { try { await navigator.share({ files: [f], title: a.assetNo }); return; } catch (e) { if (e && e.name === 'AbortError') return; } }
       saveFile(f); toast('This phone can’t share pictures from here, so it was saved instead.');
     });
-    body.querySelector('#lbSave').addEventListener('click', async () => { saveFile(await file()); toast('Saved ' + a.assetNo + ' label'); });
+    body.querySelector('#lbSave').addEventListener('click', async () => {
+      if (CAP) {   // the Android app saves into Documents
+        try { const data = $('lbCanvas').toDataURL('image/png').split(',')[1]; await nat('Filesystem', 'writeFile', { path: 'Mareez IT/' + (await file()).name, data: data, directory: 'DOCUMENTS', recursive: true }); toast('Saved in Documents › Mareez IT'); return; }
+        catch (e) { toast('Could not save here. Use Share instead.', true); return; }
+      }
+      saveFile(await file()); toast('Saved ' + a.assetNo + ' label');
+    });
     draw();
   });
 }
@@ -394,7 +534,8 @@ const devItem = (a, extra) => '<button type="button" class="item" data-open="' +
 
 /* ---------- devices ---------- */
 const DF = [['all', 'All'], ['In stock', 'In stock'], ['Assigned', 'With people'], ['overdue', 'Overdue'], ['soon', 'Due soon'], ['pending', 'Awaiting receipt'], ['notrec', 'Not received'], ['Under repair', 'Repair'], ['Lost', 'Lost'], ['Retired', 'Retired']];
-ROUTES.devices = () => {
+ROUTES.devices = f => {
+  if (f && DF.some(x => x[0] === f)) { S.df = f; S.dq = ''; history.replaceState(null, '', '#/devices'); }
   setHead('Devices', { act: can('devices.edit') ? '<button type="button" class="act" data-go="add">+ Add</button>' : '' });
   S.df = S.df || 'all';
   $('view').innerHTML = '<div class="search"><input type="search" id="dq" placeholder="Search name, asset no, serial, person" aria-label="Search devices" value="' + esc(S.dq || '') + '"></div>' +
@@ -716,9 +857,15 @@ ROUTES.more = () => {
   const u = S.b.user, row = (k, icon, label, extra) => '<button type="button" class="item" ' + k + '>' + ic(icon) + '<div class="t"><b>' + esc(label) + '</b></div>' + (extra || '') + CHEV + '</button>';
   $('view').innerHTML = '<div class="card pad" style="margin-bottom:12px"><b style="font-size:17px">' + esc(u.name) + '</b><p style="margin:2px 0 0;color:var(--mute)">' + esc(u.role + (u.branchId ? ' · ' + brName(u.branchId) : '')) + '</p></div>' +
     '<div class="card list more">' + (can('handovers.view') ? row('data-go="requests"', 'req', 'Requests', S.b.requestsOpen ? '<span class="chip c-warn">' + S.b.requestsOpen + ' waiting</span>' : '') + row('data-go="history"', 'hist', 'Handover history') : '') +
-    row('data-go="categories"', 'cat', 'Categories') + '<a class="item" href="' + esc(S.b.publicUrl || S.b.webAppUrl || '#') + '" target="_blank" rel="noopener">' + ic('web') + '<div class="t"><b>Open the website</b><small>Employees, branches, users, settings, printing</small></div>' + CHEV + '</a>' +
-    row('id="moOut"', 'out', 'Sign out') + '</div>';
+    row('data-go="categories"', 'cat', 'Categories') + row('id="moWeb"', 'web', 'Open the website') +
+    (CAP && bioOn('mgmt') ? row('id="moBio"', 'pin', 'Turn off fingerprint sign-in') : '') +
+    (S.upd ? row('id="moUpd"', 'add', 'Update the app to ' + S.upd.version) : '') +
+    row('id="moOut"', 'out', 'Sign out') + '</div>' + (CAP ? '<p id="appVer" style="text-align:center;font-size:12.5px;color:var(--mute)"></p>' : '');
   $('moOut').addEventListener('click', signOut);
+  $('moWeb').addEventListener('click', () => openLink(S.b.publicUrl || S.b.webAppUrl));
+  if ($('moBio')) $('moBio').addEventListener('click', () => { bioForget('mgmt'); toast('Fingerprint sign-in is off'); ROUTES.more(); });
+  if ($('moUpd')) $('moUpd').addEventListener('click', () => openLink(new URL(S.upd.apk, location.href).href));
+  if (CAP) nat('App', 'getInfo').then(i => { if ($('appVer')) $('appVer').textContent = 'App version ' + i.version + ' (' + i.build + ')'; }).catch(() => {});
 };
 
 /* ---------- employee side ---------- */
@@ -746,8 +893,13 @@ ROUTES.me = () => {
     (d.requests.length ? '<h2 class="sec">My requests</h2><div class="card"><ul class="feed">' + d.requests.map(r => '<li><b>' + esc(r.type === 'Extension' ? 'More time until ' + fmtD(r.wantedDate) : r.kind + (r.items ? ': ' + r.items : '')) + '</b> · ' + esc(r.assetNos) +
       ' <span class="chip ' + ({ Pending: 'c-warn', Open: 'c-warn', Approved: 'c-ok', Resolved: 'c-ok', Declined: 'c-bad' }[r.status] || 'c-none') + '">' + esc(r.status) + '</span><small>' + esc(r.id + ' · ' + fmtD(r.createdAt) + (r.decisionNote ? ' · IT: ' + r.decisionNote : '')) + '</small></li>').join('') + '</ul></div>' : '');
   S.empMsg = '';
-  $('meMenu').addEventListener('click', () => sheet('Account', '<div class="card list"><button type="button" class="item" id="aPin">' + ic('pin') + '<div class="t"><b>Change PIN</b></div>' + CHEV + '</button><button type="button" class="item" id="aOut">' + ic('out') + '<div class="t"><b>Sign out</b></div>' + CHEV + '</button></div>', b => {
+  $('meMenu').addEventListener('click', () => sheet('Account', '<div class="card list"><button type="button" class="item" id="aPin">' + ic('pin') + '<div class="t"><b>Change PIN</b></div>' + CHEV + '</button>' +
+    (CAP && bioOn('emp') ? '<button type="button" class="item" id="aBio">' + ic('pin') + '<div class="t"><b>Turn off fingerprint sign-in</b></div>' + CHEV + '</button>' : '') +
+    (S.upd ? '<button type="button" class="item" id="aUpd">' + ic('add') + '<div class="t"><b>Update the app to ' + esc(S.upd.version) + '</b></div>' + CHEV + '</button>' : '') +
+    '<button type="button" class="item" id="aOut">' + ic('out') + '<div class="t"><b>Sign out</b></div>' + CHEV + '</button></div>', b => {
     b.querySelector('#aOut').addEventListener('click', signOut);
+    if (b.querySelector('#aBio')) b.querySelector('#aBio').addEventListener('click', () => { bioForget('emp'); closeSheet(); toast('Fingerprint sign-in is off'); });
+    if (b.querySelector('#aUpd')) b.querySelector('#aUpd').addEventListener('click', () => openLink(new URL(S.upd.apk, location.href).href));
     b.querySelector('#aPin').addEventListener('click', pinSheet);
   }));
   if ($('eDevs')) $('eDevs').addEventListener('change', e => { if (e.target.value) { e.target.checked ? sel.add(e.target.value) : sel.delete(e.target.value); } ['eExt', 'eProb'].forEach(id => { if ($(id)) $(id).disabled = !sel.size; }); });
@@ -794,7 +946,11 @@ function pinSheet() {
       if (!/^\d{6}$/.test($('cNew').value)) return err('The new PIN must be 6 digits.');
       if ($('cNew').value !== $('cNew2').value) return err('The two new PINs are not the same.');
       const done = busyBtn(ev.target, 'Saving…');
-      try { await emp('changePin', { old: $('cOld').value, pin: $('cNew').value }); closeSheet(); toast('Your PIN is changed'); } catch (x) { err(x.message); done(); }
+      try {
+        await emp('changePin', { old: $('cOld').value, pin: $('cNew').value });
+        if (CAP && bioOn('emp')) { try { const c = await nat('NativeBiometric', 'getCredentials', { server: BIO.emp }); await nat('NativeBiometric', 'setCredentials', { server: BIO.emp, username: c.username, password: $('cNew').value }); } catch (e) { bioForget('emp'); } }
+        closeSheet(); toast('Your PIN is changed');
+      } catch (x) { err(x.message); done(); }
     });
   });
 }
@@ -846,20 +1002,37 @@ ROUTES.accept = i => {
   $('view').onchange = e => { const c = e.target.closest('[data-acc]'); if (!c) return; const no = c.dataset.acc; const l = st.miss[no] || (st.miss[no] = []); if (c.checked) st.miss[no] = l.filter(x => x !== c.value); else if (l.indexOf(c.value) === -1) l.push(c.value); };
 };
 
+/* ---------- Android Back button: closes the scanner or a sheet first, then goes back a screen ---------- */
+if (CAP) {
+  try {
+    CAP.addListener('App', 'backButton', () => {
+      if (!$('scanner').hidden) { closeScanner(); return; }
+      if (!$('sheet').hidden) { closeSheet(); return; }
+      const cur = location.hash.replace(/^#\/?/, '').split('/')[0];
+      if (!S.mode || !$('shell') || $('shell').hidden || cur === '' || cur === 'home' || cur === 'me') { nat('App', 'minimizeApp').catch(() => nat('App', 'exitApp')); return; }
+      history.back();
+    });
+  } catch (e) {}
+}
+
 /* ---------- start ---------- */
 function shellOn() { $('boot').hidden = true; $('signin').hidden = true; $('shell').hidden = false; }
+function afterStart() {
+  pushStart(); checkUpdate();
+  if (S.afterSignIn) { const r = S.afterSignIn; S.afterSignIn = ''; setTimeout(() => openRoute(r), 300); }
+}
 function startMgmt() {
-  shellOn();
+  shellOn(); afterStart();
   if (!location.hash || /^#\/?(me|accept)/.test(location.hash)) location.hash = '#/home'; else route();
   clearInterval(S.poll);
   S.poll = setInterval(() => { if (!document.hidden && S.mode === 'mgmt') refreshBoot(true).then(ok => { if (ok) { tabs(); const cur = location.hash.replace(/^#\/?/, '').split('/')[0]; if (cur === 'home' || cur === '') ROUTES.home(); } }); }, 60000);
 }
 async function startEmp() {
-  shellOn();
+  shellOn(); afterStart();
   $('view').innerHTML = '<p class="empty">Loading…</p>';
   if (!location.hash || !/^#\/?(me|accept)/.test(location.hash)) location.hash = '#/me'; else route();
   const had = !!S.emp;
-  try { await empLoad(had); if (!had || $('sheet').hidden) route(); } catch (e) { if (S.mode && !had) $('view').innerHTML = '<p class="msg bad">' + esc(e.message) + '</p>'; }
+  try { await empLoad(had); if (/^#\/?(me)?$/.test(location.hash)) ROUTES.me(); else if (!had) route(); }   /* redraw without closing a sheet they opened meanwhile */ catch (e) { if (S.mode && !had) $('view').innerHTML = '<p class="msg bad">' + esc(e.message) + '</p>'; }
   clearInterval(S.poll);
   S.poll = setInterval(async () => {   // keep it live: new handovers and answers show up by themselves
     if (document.hidden || S.mode !== 'emp' || !$('sheet').hidden || /^#\/?accept/.test(location.hash)) return;
@@ -870,8 +1043,9 @@ async function startEmp() {
 document.addEventListener('visibilitychange', () => { if (!document.hidden && S.mode === 'emp' && /^#\/?me/.test(location.hash)) empLoad(true).then(() => ROUTES.me()).catch(() => {}); });
 (function start() {
   const st = store.get();
+  S.pushToken = st.pushToken || '';
   if (!API) { $('boot').innerHTML = '<p>The app is not set up yet (config.js).</p>'; return; }
   if (st.mode === 'mgmt' && st.token && st.boot) { S.mode = 'mgmt'; S.token = st.token; S.b = st.boot; S.b.at = 0; startMgmt(); refreshBoot(true).then(ok => { if (ok) route(); }); return; }
   if (st.mode === 'emp' && st.sess) { S.mode = 'emp'; S.sess = st.sess; S.emp = st.empData || null; startEmp(); return; }
-  showSignIn();
+  showSignIn(undefined, '', true);
 })();

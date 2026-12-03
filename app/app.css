@@ -174,3 +174,5 @@ h2.sec:first-child{margin-top:4px}
 .toast.bad{background:var(--bad)}
 @media (prefers-reduced-motion:reduce){.loadbar.on{animation:none;background:var(--ac)}}
 @media (min-width:720px){.tiles{grid-template-columns:repeat(4,minmax(0,1fr))}}
+.btn.bio{margin-top:10px;background:#fff;border:1.5px solid var(--ac);color:var(--ac);font-weight:600}
+.updbar{display:block;width:100%;border:0;background:#fff4d6;color:#6b4300;font:inherit;font-size:14.5px;font-weight:600;padding:11px 16px;text-align:left;border-bottom:1px solid #f1dca6}
